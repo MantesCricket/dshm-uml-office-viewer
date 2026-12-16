@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <defs><linearGradient id="umlPaper" x1="8" y1="6" x2="27" y2="28" gradientUnits="userSpaceOnUse"><stop stop-color="#57BDB8"/><stop offset="1" stop-color="#277CA0"/></linearGradient></defs>
+  <path fill="url(#umlPaper)" fill-rule="evenodd" d="M10 6h9l6 6v3.7A8 8 0 0 0 14.8 28H10a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Zm8 2v5h5Zm-7 6v1.7h5V14Zm0 4v1.7h3V18Z"/>
+  <g stroke="#328FA7" stroke-width="2.4"><circle cx="21.4" cy="21.7" r="5.1"/><path d="m25 25.3 3.5 3.5" stroke-linecap="round"/></g>
+</svg>
