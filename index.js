@@ -9,18 +9,8 @@ const engines = {
   'fast.py':'fe3e6a6e01e51dc3c6eaae6bdba36376a203a79ea826ea97318e4c7974df1649',
   'office.py':'e3fb26baf4378f8fcc458ee71f06b16a4d1e1b1bf89edab7134cdd954b46f421'
 }
-// The pinned PDF worker accepts one input and exits. Overlap the validator import
-// with that process instead of running an idle server or skipping PDF validation.
-const runner = `import os,sys,threading
-sys.path.insert(0,os.path.abspath('uml-office'))
-import fast,office
-original=office.worker
-def worker(*args):
-    threading.Thread(target=__import__,args=('pypdf',),daemon=True).start()
-    return original(*args)
-office.worker=worker
-office.prepare=fast.prepare
-office.main()`
+// Only send the packaged runner to the guest. Never source it from the shared workspace.
+const runnerUrl = new URL('./runner.py', import.meta.url)
 const supported = path => typeof path==='string' && path.startsWith(ROOT+'/') &&
   path===resolve(path) && !/[\x00-\x1f\\]/.test(path) && /\.(pptx|docx)$/i.test(path)
 const quote=s=>"'"+s.replaceAll("'", "'\\''")+"'"
@@ -98,6 +88,7 @@ async function convert(ctx,sessionId,source,fingerprint,signal) {
   const temp=await mkdtemp(ROOT+'/.uml-pdf-15cfb922-')
   const out=join(temp,'result'),pdf=join(out,basename(source,extname(source))+'.pdf')
   try {
+    const runner=await readFile(runnerUrl,'utf8')
     const command=`test "$(pwd -P)" = ${quote(ROOT)} || { echo 'UML 工作区不匹配。' >&2; exit 1; }; python3 -I -c ${quote(runner)} pdf ${quote('./'+relative(ROOT,source))} -o ${quote(relative(ROOT,out))}`
     const spec=shell.resolve({command,workdir:ROOT,sandboxPolicy,signal,timeoutMs:240000,onExpiry:'kill',stdoutMaxBytes:65536})
     check(spec.workdir===ROOT,'UML 工作目录不匹配。')
