@@ -1,7 +1,7 @@
 {
   "name": "@dsh-local/view-15cfb922-8fa1-4392-9b95-93bbdcd95038",
-  "version": "1.0.0",
-  "description": "UML Office Viewer · 文档预览器",
+  "version": "2.0.0",
+  "description": "UML Office Viewer · DSHM PDF adapter",
   "private": true,
   "type": "module",
   "exports": {
@@ -12,11 +12,11 @@
   },
   "files": ["index.js", "client.js", "locale/*.json", "icon.svg", "cordis.patch.yml"],
   "dsh": {
-    "bundle": {"patch": "./cordis.patch.yml"},
+    "bundle": {"patch":"./cordis.patch.yml"},
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-ui-sidebar-right", "@deepseek-ai/dsh-client-ui-sidebar-documentpreview"]
+      "inject": ["@deepseek-ai/dsh-client-ui-sidebar-documentpreview", "@deepseek-ai/dsh-client-ui-sidebar-right"]
     }
   }
 }
