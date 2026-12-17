@@ -6,13 +6,13 @@ window.__ModuleLoader__.load({
     const key = 'uml-office-15cfb922/pdf'
     const office = '@deepseek-ai/dsh-client-ui-sidebar-documentpreview/office'
     const ns = 'umlOffice15cfb922'
-    const root = '/storage/Users/currentUser/DSH-Documents/'
+    const roots = ['/storage/Users/currentUser/DSH/','/storage/Users/currentUser/DSH-Documents/']
     const labels = {
-      zh:{title:'原版预览 · UML',busy:'正在转换文档…',retry:'重试',outside:'请选择 DSH-Documents 中的文档，或切换「打开方式」。',bad:'未收到有效的 PDF。',failed:'转换失败，可重试或切换「打开方式」。'},
-      en:{title:'Original layout · UML',busy:'Converting document…',retry:'Retry',outside:'Choose a document in DSH-Documents or use Open with.',bad:'Invalid PDF response.',failed:'Conversion failed. Retry or use Open with.'}
+      zh:{title:'原版预览 · UML',busy:'正在转换文档…',retry:'重试',outside:'请选择 DSH 或 DSH-Documents 中的文档，或切换「打开方式」。',bad:'未收到有效的 PDF。',failed:'转换失败，可重试或切换「打开方式」。'},
+      en:{title:'Original layout · UML',busy:'Converting document…',retry:'Retry',outside:'Choose a document in DSH or DSH-Documents, or use Open with.',bad:'Invalid PDF response.',failed:'Conversion failed. Retry or use Open with.'}
     }
     async function convert(source,sessionId,signal,t) {
-      if (!source.startsWith(root)) throw Error(t('outside'))
+      if (!roots.some(root=>source.startsWith(root))) throw Error(t('outside'))
       const response=await fetch('/uml-office-15cfb922/pdf',{
         method:'POST',credentials:'same-origin',signal,redirect:'error',
         headers:{'X-UML-View':'2','Content-Type':'application/json'},

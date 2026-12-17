@@ -1,6 +1,6 @@
 {
   "name": "@dsh-local/view-15cfb922-8fa1-4392-9b95-93bbdcd95038",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "UML Office Viewer · DSHM PDF adapter",
   "private": true,
   "type": "module",
@@ -10,7 +10,7 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["index.js", "runner.py", "cache.js", "disk.js", "client.js", "locale/*.json", "icon.svg", "cordis.patch.yml"],
+  "files": ["index.js", "roots.js", "runner.py", "cache.js", "disk.js", "client.js", "locale/*.json", "icon.svg", "cordis.patch.yml"],
   "dsh": {
     "bundle": {"patch":"./cordis.patch.yml"},
     "client": {

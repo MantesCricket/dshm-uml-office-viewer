@@ -112,10 +112,36 @@ def prepare(fast, office):
     return fast.ORIGINAL()
 
 
+def load_engines(digests):
+    # Do not import from a writable project directory (shadow modules / stale pyc).
+    import hashlib
+    from pathlib import Path
+    from types import ModuleType
+    for name in ('office', 'fast'):
+        path = Path.cwd() / 'uml-office' / (name + '.py')
+        if path.resolve() != path:
+            raise ValueError('不支持引擎符号链接')
+        code = path.read_bytes()
+        if hashlib.sha256(code).hexdigest() != digests[path.name]:
+            raise ValueError('UML Office 脚本校验失败')
+        mod = ModuleType(name)
+        mod.__file__ = str(path)
+        sys.modules[name] = mod
+        exec(compile(code, str(path), 'exec'), mod.__dict__)
+    return sys.modules['fast'], sys.modules['office']
+
+
 def main():
-    sys.path.insert(0, os.path.abspath('uml-office'))
-    import fast, office
-    sys.path.pop(0)
+    import json
+    # The previously loaded 2.3 host can still read this file before a reload.
+    if sys.argv[1:2] == ['pdf']:
+        digests = {
+            'fast.py': 'fe3e6a6e01e51dc3c6eaae6bdba36376a203a79ea826ea97318e4c7974df1649',
+            'office.py': 'e3fb26baf4378f8fcc458ee71f06b16a4d1e1b1bf89edab7134cdd954b46f421',
+        }
+    else:
+        digests = json.loads(sys.argv.pop(1))
+    fast, office = load_engines(digests)
     original = office.worker
 
     def worker(*args):
