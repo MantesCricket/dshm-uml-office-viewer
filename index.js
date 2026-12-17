@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { lstat, mkdtemp, open, readFile, realpath, rmdir, unlink } from 'node:fs/promises'
 import { basename, dirname, extname, join, relative, resolve } from 'node:path'
+import { createPreviewCache } from './cache.js'
 
 const ROOT = '/storage/Users/currentUser/DSH-Documents'
 const engines = {
@@ -29,19 +30,50 @@ async function release(temp,out,pdf) {
     await rmdir(temp)
   } catch { /* Do not remove unexpected content. */ }
 }
-async function convert(ctx,sessionId,source,signal) {
+// Match by content as well as version: editors can preserve size and mtime.
+async function digestSource(source,size,signal) {
+  const handle=await open(source,'r')
+  try {
+    const hash=createHash('sha256')
+    const chunk=Buffer.allocUnsafe(Math.min(size,256*1024))
+    let offset=0
+    while(offset<size) {
+      signal.throwIfAborted()
+      const {bytesRead}=await handle.read(chunk,0,Math.min(size-offset,chunk.length),offset)
+      check(bytesRead>0,'文档已变化，请重新读取。')
+      hash.update(chunk.subarray(0,bytesRead))
+      offset+=bytesRead
+    }
+    check((await handle.stat()).size===size,'文档已变化，请重新读取。')
+    return hash.digest('hex')
+  } finally {await handle.close()}
+}
+
+// Check the requesting session before every lookup, including cache hits.
+async function authorize(ctx,sessionId,source,signal) {
   signal.throwIfAborted()
   const scope=await ctx.workspaceFiles.scopeOf(sessionId)
   const agent=ctx.agents.get(sessionId),session=agent?.session
   check(scope && session && !ctx.workingDirectory.host(session),'需要可用的本机会话。')
-  const shell=ctx.get('agentPresets')?.serviceFor(agent,'shell') ?? ctx.get('shell')
-  check(shell,'UML Shell 不可用。')
   const sandboxPolicy=ctx.sandboxPolicy.resolve({session})
   check(sandboxPolicy.mode==='danger-full-access' || (sandboxPolicy.mode==='workspace-write' &&
     [sandboxPolicy.workspaceRoot,...(sandboxPolicy.additionalWritableRoots||[])].some(dir=>within(dir,ROOT))), '请在获授权的 DSH-Documents 工作区预览。')
   const file=await ctx.workspaceFiles.readBytes(scope,source,{range:{offset:0,length:1}},signal)
   check(file.absolutePath===source && file.version,'文档来源不匹配。')
-  check((await local(source)).size<=32*1024**2,'文档超过 32 MiB。')
+  const {size}=await local(source)
+  check(size>0 && size<=32*1024**2,'文档为空或超过 32 MiB。')
+  const hash=await digestSource(source,size,signal)
+  const current=await ctx.workspaceFiles.stat(scope,source,signal)
+  check(current.version===file.version && current.absolutePath===source,'文档已变化，请重新读取。')
+  return {agent,sandboxPolicy,version:file.version,fingerprint:JSON.stringify([file.version,hash])}
+}
+
+async function convert(ctx,sessionId,source,fingerprint,signal) {
+  // A queued job may outlive the session's permissions or the file revision.
+  const {agent,sandboxPolicy,fingerprint:before}=await authorize(ctx,sessionId,source,signal)
+  check(before===fingerprint,'文档已变化，请重新读取。')
+  const shell=ctx.get('agentPresets')?.serviceFor(agent,'shell') ?? ctx.get('shell')
+  check(shell,'UML Shell 不可用。')
   for(const [name,digest] of Object.entries(engines)) {
     const script=join(ROOT,'uml-office',name)
     await local(script)
@@ -60,8 +92,6 @@ async function convert(ctx,sessionId,source,signal) {
     check(!result.aborted && !result.timedOut,'转换已中止或超时。')
     check(result.exitCode===0 && result.stdout.text.split(/\r?\n/).some(line=>line.trim()==='OK: '+out),
       (result.stderr?.text || result.stdout.text || '转换未完成。').trim().slice(-320))
-    const current=await ctx.workspaceFiles.stat(scope,source,signal)
-    check(current.version===file.version && current.absolutePath===source,'文档已变化，请重新读取。')
     await local(pdf)
     const handle=await open(pdf,'r')
     try {
@@ -69,14 +99,16 @@ async function convert(ctx,sessionId,source,signal) {
       check(size>8 && size<=32*1024**2,'PDF 为空或超过 32 MiB。')
       const data=await handle.readFile({signal})
       check(data.length===size && data.toString('ascii',0,5)==='%PDF-' && data.subarray(-1024).includes('%%EOF'),'转换生成的 PDF 不完整。')
-      return {data,version:file.version}
+      const after=await authorize(ctx,sessionId,source,signal)
+      check(after.fingerprint===fingerprint,'文档已变化，请重新读取。')
+      return data
     } finally {await handle.close()}
   } finally {await release(temp,out,pdf)}
 }
 export const inject=['webServer','agents','workingDirectory','sandboxPolicy','workspaceFiles']
 export function apply(ctx) {
   ctx.effect(()=>{
-    let tail=Promise.resolve()
+    const cache=createPreviewCache()
     const jobs=new Set()
     const unregister=ctx.webServer.register({kind:'exact',path:'/uml-office-15cfb922/pdf',auth:'required',async handler(req,res,peer){
       const fail=(status,error)=>{
@@ -95,17 +127,18 @@ export function apply(ctx) {
         const {sessionId,source}=JSON.parse(body)
         check(typeof sessionId==='string' && sessionId.length>0 && sessionId.length<160,'无效会话。')
         check(typeof source==='string' && source.startsWith(ROOT+'/') && source===resolve(source) && /\.(pptx|docx)$/i.test(source),'仅支持工作区内的 DOCX、PPTX。')
-        check(jobs.size<6,'预览任务较多，请稍后重试。')
+        check(jobs.size<12,'预览任务较多，请稍后重试。')
         jobs.add(ctl)
-        const job=tail.then(()=>convert(ctx,sessionId,source,ctl.signal))
-        tail=job.then(()=>{},()=>{})
-        const {data,version}=await job
+        const {version,fingerprint}=await authorize(ctx,sessionId,source,ctl.signal)
+        const key=JSON.stringify([sessionId,source])
+        const {data,status}=await cache.get(key,fingerprint,ctl.signal,
+          signal=>convert(ctx,sessionId,source,fingerprint,signal))
         if(ctl.signal.aborted || res.destroyed)return
-        res.writeHead(200,{'Content-Type':'application/pdf','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Content-Length':data.length,'X-UML-Version':encodeURIComponent(version)})
+        res.writeHead(200,{'Content-Type':'application/pdf','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Content-Length':data.length,'X-UML-Version':encodeURIComponent(version),'X-UML-Cache':status})
         res.end(data)
       } catch(e){fail(400,String(e.message||e).slice(-360))}
       finally{jobs.delete(ctl)}
     }})
-    return async()=>{unregister();for(const ctl of jobs)ctl.abort();await tail}
+    return async()=>{unregister();for(const ctl of jobs)ctl.abort();await cache.dispose()}
   })
 }
