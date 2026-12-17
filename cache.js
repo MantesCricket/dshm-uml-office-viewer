@@ -1,6 +1,6 @@
-// One cache per live plugin instance. Nothing is written to client storage or disk.
+// One memory cache per live plugin instance. Optional host-only persistence.
 export function createPreviewCache({
-  maxBytes = 24 * 1024 ** 2, maxEntries = 8, idleMs = 20 * 60_000, graceMs = 1500
+  maxBytes = 24 * 1024 ** 2, maxEntries = 8, idleMs = 20 * 60_000, graceMs = 1500, disk
 } = {}) {
   const ready = new Map()
   const pending = new Map()
@@ -41,6 +41,7 @@ export function createPreviewCache({
       const data = await render(ctl.signal)
       ctl.signal.throwIfAborted()
       remember(key, fingerprint, data)
+      if (disk) void disk.save(key, fingerprint, data)
       return data
     }).finally(() => {
       job.done = true
@@ -51,7 +52,7 @@ export function createPreviewCache({
     return job
   }
 
-  async function get(key, fingerprint, signal, render) {
+  async function get(key, fingerprint, signal, render, background = false) {
     signal.throwIfAborted()
     if (closed) throw Error('预览服务已关闭。')
     const hit = ready.get(key)
@@ -60,8 +61,21 @@ export function createPreviewCache({
       return { data: hit.data, status: 'hit' }
     }
     if (hit) forget(key)
-    const existing = pending.get(JSON.stringify([key, fingerprint]))
+    const id = JSON.stringify([key, fingerprint])
+    if (disk && !pending.has(id)) {
+      const data = await disk.load(key, fingerprint, signal)
+      signal.throwIfAborted()
+      if (closed) throw Error('预览服务已关闭。')
+      const recent = ready.get(key)
+      if (recent?.fingerprint === fingerprint) return { data: recent.data, status: 'hit' }
+      if (data) {
+        remember(key, fingerprint, data)
+        return { data, status: 'disk' }
+      }
+    }
+    const existing = pending.get(id)
     const join = existing && !existing.ctl.signal.aborted
+    if (background && !join && pending.size) return
     const job = join ? existing : enqueue(key, fingerprint, render)
     clearTimeout(job.orphan)
     job.readers++
@@ -91,7 +105,7 @@ export function createPreviewCache({
       clearTimeout(job.orphan)
       job.ctl.abort()
     }
-    return tail
+    return tail.then(() => disk?.flush())
   }
   return { get, dispose }
 }

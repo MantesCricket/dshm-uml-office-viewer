@@ -2,12 +2,27 @@ import { createHash } from 'node:crypto'
 import { lstat, mkdtemp, open, readFile, realpath, rmdir, unlink } from 'node:fs/promises'
 import { basename, dirname, extname, join, relative, resolve } from 'node:path'
 import { createPreviewCache } from './cache.js'
+import { appCacheRoot, createDiskCache } from './disk.js'
 
 const ROOT = '/storage/Users/currentUser/DSH-Documents'
 const engines = {
   'fast.py':'fe3e6a6e01e51dc3c6eaae6bdba36376a203a79ea826ea97318e4c7974df1649',
   'office.py':'e3fb26baf4378f8fcc458ee71f06b16a4d1e1b1bf89edab7134cdd954b46f421'
 }
+// The pinned PDF worker accepts one input and exits. Overlap the validator import
+// with that process instead of running an idle server or skipping PDF validation.
+const runner = `import os,sys,threading
+sys.path.insert(0,os.path.abspath('uml-office'))
+import fast,office
+original=office.worker
+def worker(*args):
+    threading.Thread(target=__import__,args=('pypdf',),daemon=True).start()
+    return original(*args)
+office.worker=worker
+office.prepare=fast.prepare
+office.main()`
+const supported = path => typeof path==='string' && path.startsWith(ROOT+'/') &&
+  path===resolve(path) && !/[\x00-\x1f\\]/.test(path) && /\.(pptx|docx)$/i.test(path)
 const quote=s=>"'"+s.replaceAll("'", "'\\''")+"'"
 const check=(ok,message)=>{if(!ok)throw Error(message)}
 const within=(dir,file)=>!!dir && (file===dir || file.startsWith(dir+'/'))
@@ -83,7 +98,7 @@ async function convert(ctx,sessionId,source,fingerprint,signal) {
   const temp=await mkdtemp(ROOT+'/.uml-pdf-15cfb922-')
   const out=join(temp,'result'),pdf=join(out,basename(source,extname(source))+'.pdf')
   try {
-    const command=`test "$(pwd -P)" = ${quote(ROOT)} || { echo 'UML 工作区不匹配。' >&2; exit 1; }; python3 uml-office/fast.py pdf ${quote('./'+relative(ROOT,source))} -o ${quote(relative(ROOT,out))}`
+    const command=`test "$(pwd -P)" = ${quote(ROOT)} || { echo 'UML 工作区不匹配。' >&2; exit 1; }; python3 -I -c ${quote(runner)} pdf ${quote('./'+relative(ROOT,source))} -o ${quote(relative(ROOT,out))}`
     const spec=shell.resolve({command,workdir:ROOT,sandboxPolicy,signal,timeoutMs:240000,onExpiry:'kill',stdoutMaxBytes:65536})
     check(spec.workdir===ROOT,'UML 工作目录不匹配。')
     const run=await shell.execute(spec)
@@ -108,8 +123,49 @@ async function convert(ctx,sessionId,source,fingerprint,signal) {
 export const inject=['webServer','agents','workingDirectory','sandboxPolicy','workspaceFiles']
 export function apply(ctx) {
   ctx.effect(()=>{
-    const cache=createPreviewCache()
+    const disk=createDiskCache(appCacheRoot(),JSON.stringify(['pdf-0.2.4',engines]))
+    const cache=createPreviewCache({disk})
     const jobs=new Set()
+    async function preview(sessionId,source,signal,background=false) {
+      const {version,fingerprint}=await authorize(ctx,sessionId,source,signal)
+      const key=JSON.stringify([sessionId,source])
+      const result=await cache.get(key,fingerprint,signal,
+        shared=>convert(ctx,sessionId,source,fingerprint,shared),background)
+      if (!result) return
+      if (result.status==='disk') {
+        const scope=await ctx.workspaceFiles.scopeOf(sessionId)
+        const current=await ctx.workspaceFiles.stat(scope,source,signal)
+        check(current.version===version && current.absolutePath===source,'文档已变化，请重新读取。')
+      }
+      return {...result,version}
+    }
+    // Only successful, explicit local deliveries are candidates. Never scan a
+    // folder or run a command at startup. Skip speculative work on busy hosts.
+    let lastShell, warming
+    const stopWarm=ctx.on('tools/result',(exec,result)=>{
+      if (exec.name==='bash') {
+        lastShell=undefined
+        if (exec.agent && !exec.host && !result.isError && exec.arguments?.workdir===ROOT)
+          lastShell={id:exec.agent.id,time:Date.now()}
+        return
+      }
+      if (exec.name!=='present' || exec.host || result.isError || !exec.agent ||
+          !Array.isArray(result.value?.files) || jobs.size || warming) return
+      const {id,session}=exec.agent
+      if (!session || ctx.workingDirectory.host(session)) return
+      const recent=lastShell?.id===id && Date.now()-lastShell.time<5*60_000
+      if (!recent && ctx.workingDirectory.get(session)!==ROOT) return
+      const source=result.value.files.find(file=>supported(file?.path))?.path
+      if (!source) return
+      const ctl=new AbortController()
+      warming=ctl
+      const timer=setTimeout(()=>ctl.abort(),120_000)
+      void local(source).then(info=>{
+        // A delivery can also name an old document; don't eagerly parse it.
+        if (jobs.size || ctl.signal.aborted || Math.abs(Date.now()-info.mtimeMs)>15*60_000) return
+        return preview(id,source,ctl.signal,true)
+      }).catch(()=>{}).finally(()=>{clearTimeout(timer);warming=undefined})
+    })
     const unregister=ctx.webServer.register({kind:'exact',path:'/uml-office-15cfb922/pdf',auth:'required',async handler(req,res,peer){
       const fail=(status,error)=>{
         if(res.destroyed || res.writableEnded || res.headersSent)return
@@ -126,19 +182,20 @@ export function apply(ctx) {
         for await(const part of req){body+=part;check(body.length<=8192,'请求过长。')}
         const {sessionId,source}=JSON.parse(body)
         check(typeof sessionId==='string' && sessionId.length>0 && sessionId.length<160,'无效会话。')
-        check(typeof source==='string' && source.startsWith(ROOT+'/') && source===resolve(source) && /\.(pptx|docx)$/i.test(source),'仅支持工作区内的 DOCX、PPTX。')
+        check(supported(source),'仅支持工作区内的 DOCX、PPTX。')
         check(jobs.size<12,'预览任务较多，请稍后重试。')
         jobs.add(ctl)
-        const {version,fingerprint}=await authorize(ctx,sessionId,source,ctl.signal)
-        const key=JSON.stringify([sessionId,source])
-        const {data,status}=await cache.get(key,fingerprint,ctl.signal,
-          signal=>convert(ctx,sessionId,source,fingerprint,signal))
+        const {version,data,status}=await preview(sessionId,source,ctl.signal)
         if(ctl.signal.aborted || res.destroyed)return
         res.writeHead(200,{'Content-Type':'application/pdf','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Content-Length':data.length,'X-UML-Version':encodeURIComponent(version),'X-UML-Cache':status})
         res.end(data)
       } catch(e){fail(400,String(e.message||e).slice(-360))}
       finally{jobs.delete(ctl)}
     }})
-    return async()=>{unregister();for(const ctl of jobs)ctl.abort();await cache.dispose()}
+    return async()=>{
+      stopWarm();unregister();warming?.abort()
+      for(const ctl of jobs)ctl.abort()
+      await cache.dispose()
+    }
   })
 }

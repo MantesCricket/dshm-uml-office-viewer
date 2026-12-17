@@ -2,6 +2,10 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
 import { createPreviewCache } from './cache.js'
+import { appCacheRoot, createDiskCache } from './disk.js'
+import { mkdtemp, readdir, rmdir, writeFile, readFile, utimes } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 const signal = new AbortController().signal
 const bytes = () => Buffer.from('ok')
@@ -75,5 +79,62 @@ test('changed content, rejected requests and independent sessions cannot yield s
   await assert.rejects(cache.get('a/file', '1:new', signal, () => { throw Error('failed') }), /failed/)
   assert.equal((await cache.get('a/file', '1:new', signal, bytes)).status, 'miss')
   assert.equal((await cache.get('a/file', '1:new', signal, unexpected)).status, 'hit')
+  await cache.dispose()
+})
+
+test('persistence fails closed outside the private sandbox', () => {
+  assert.equal(appCacheRoot('/storage/Users/currentUser/Download'), undefined)
+  assert.equal(appCacheRoot('/data/storage/el2/base/haps/phone/files/../../files'), undefined)
+  assert.equal(appCacheRoot('/data/storage/el2/base/haps/phone/files'), '/data/storage/el2/base/haps/phone/cache')
+  assert.equal(createDiskCache(undefined, 'test'), undefined)
+})
+
+test('disk: reuse validated bytes only; isolate revisions, sessions, engines, corruption and expiry', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'office-cache-test-'))
+  const dir = join(root, 'uml-office-15cfb922-v1')
+  const disk = createDiskCache(root, 'test', { limit: 1 })
+  const pdf = Buffer.from('%PDF-1.6\npreview\n%%EOF')
+  try {
+    const first = createPreviewCache({ disk })
+    assert.equal((await first.get('a', '1', signal, () => pdf)).status, 'miss')
+    await first.dispose()
+    const fresh = createPreviewCache({ disk: createDiskCache(root, 'test') })
+    const cached = await fresh.get('a', '1', signal, unexpected)
+    assert.equal(cached.status, 'disk')
+    assert.deepEqual(cached.data, pdf)
+    await fresh.dispose()
+    assert.equal(await disk.load('b', '1', signal), undefined)
+    assert.equal(await disk.load('a', '2', signal), undefined)
+    const upgraded = createDiskCache(root, 'new')
+    assert.equal(await upgraded.load('a', '1', signal), undefined)
+    await upgraded.flush()
+    const path = join(dir, (await readdir(dir))[0])
+    const raw = await readFile(path)
+    raw[43] ^= 1
+    await writeFile(path, raw)
+    assert.equal(await disk.load('a', '1', signal), undefined)
+    await disk.save('a', '1', pdf)
+    await utimes(path, 1, 1)
+    assert.equal(await disk.load('a', '1', signal), undefined)
+    await disk.save('a', '2', pdf)
+    await disk.save('a', '3', pdf)
+    assert.equal((await readdir(dir)).length, 1)
+  } finally {
+    await disk.flush()
+    await createDiskCache(root, 'test', { limit: 0 }).flush()
+    await rmdir(dir)
+    await rmdir(root)
+  }
+})
+
+test('eager previews skip busy queues and share work with a real open', async () => {
+  const cache = createPreviewCache()
+  const gate = Promise.withResolvers()
+  const warm = cache.get('a', '1', signal, () => gate.promise, true)
+  assert.equal(await cache.get('b', '1', signal, unexpected, true), undefined)
+  const open = cache.get('a', '1', signal, unexpected)
+  gate.resolve(bytes())
+  assert.equal((await open).status, 'shared')
+  assert.equal((await warm).status, 'miss')
   await cache.dispose()
 })
